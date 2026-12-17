@@ -722,6 +722,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+print("CORS ALLOWED ORIGINS:", allowed_origins)
 
 app.include_router(products_router, prefix="/api")
 app.include_router(sales_router, prefix="/api")

@@ -689,6 +689,41 @@ export const api = {
   deleteInventoryItem: (inventoryId: number) => request<{ message: string }>(`/api/inventory/${inventoryId}/`, { method: "DELETE" }),
   bulkRestock: (payload: BulkRestockPayload) => request<{ ok: boolean }>("/api/inventory/bulk-restock", { method: "POST", body: JSON.stringify(payload) }),
 
+  importInventoryFile: async (file: File): Promise<{
+    ok: boolean;
+    message: string;
+    imported_count: number;
+    items?: Array<{ sku: string; product_name: string; quantity_added: number }>;
+  }> => {
+    const formData = new FormData();
+    formData.append("file", file);
+
+    const session = getSession();
+    if (!session?.user_id || !session.session_token) {
+      throw new Error("Your session is missing or expired. Please sign in again.");
+    }
+
+    const headers: Record<string, string> = {
+      "X-Actor-User-Id": String(session.user_id),
+      "X-Session-Token": session.session_token,
+      "X-Device-Id": getDeviceId(),
+    };
+
+    const res = await fetch(`${API_URL}/api/inventory/import`, {
+      method: "POST",
+      body: formData,
+      headers,
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: "Inventory import failed" }));
+      throw new Error(formatApiError(err.detail));
+    }
+
+    return res.json();
+  },
+
+
   getPurchaseOrders: (startDate?: string, endDate?: string) => {
     const params = new URLSearchParams();
     if (startDate) params.append("start_date", startDate);

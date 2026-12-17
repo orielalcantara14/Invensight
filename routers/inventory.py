@@ -1,4 +1,6 @@
-from fastapi import APIRouter, HTTPException, Header
+from fastapi import APIRouter, HTTPException, Header, File, UploadFile
+import csv
+import io
 from database import get_connection
 from models import InventoryResponse, CreateInventoryRequest, UpdateInventoryRequest, InventoryDiscrepancyRequest, BulkRestockRequest
 import psycopg2.extras
@@ -704,6 +706,291 @@ def add_inventory_discrepancy(
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+
+
+@router.post("/import")
+async def import_inventory_file(
+    file: UploadFile = File(...),
+    x_actor_user_id: str | None = Header(default=None, alias="X-Actor-User-Id"),
+    x_session_token: str | None = Header(default=None, alias="X-Session-Token")
+):
+    """Import quantities for existing inventory items using SKU matching."""
+    if not x_actor_user_id:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    try:
+        actor_id = int(x_actor_user_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid user session")
+
+    filename = (file.filename or "").strip()
+    extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if extension not in ("csv", "xlsx"):
+        raise HTTPException(status_code=400, detail="Upload a .csv or .xlsx file")
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty")
+    if len(contents) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File exceeds the 10 MB limit")
+
+    try:
+        if extension == "csv":
+            text_content = contents.decode("utf-8-sig")
+            rows = list(csv.reader(io.StringIO(text_content)))
+        else:
+            from openpyxl import load_workbook
+            workbook = load_workbook(io.BytesIO(contents), read_only=True, data_only=True)
+            try:
+                worksheet = workbook.active
+                rows = list(worksheet.iter_rows(values_only=True))
+            finally:
+                workbook.close()
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not read the file. Check its format and contents.")
+
+    if not rows:
+        raise HTTPException(status_code=400, detail="The file has no header row")
+
+    def normalize_header(value):
+        return str(value or "").strip().lower().replace(" ", "_").replace("-", "_")
+
+    headers = [normalize_header(value) for value in rows[0]]
+    sku_aliases = {"sku", "product_sku", "item_sku"}
+    quantity_aliases = {"quantity", "qty", "stock", "quantity_to_add", "qty_to_add"}
+
+    sku_index = next((i for i, value in enumerate(headers) if value in sku_aliases), None)
+    quantity_index = next((i for i, value in enumerate(headers) if value in quantity_aliases), None)
+
+    if sku_index is None or quantity_index is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Required columns are SKU and Quantity (also accepted: Qty, Stock, Quantity to Add)."
+        )
+
+    parsed_rows = []
+    seen_skus = set()
+
+    for row_number, row in enumerate(rows[1:], start=2):
+        values = list(row)
+        if not any(str(value or "").strip() for value in values):
+            continue
+
+        sku_value = values[sku_index] if sku_index < len(values) else None
+        quantity_value = values[quantity_index] if quantity_index < len(values) else None
+        sku = str(sku_value or "").strip().upper()
+
+        if not sku:
+            raise HTTPException(status_code=400, detail=f"Row {row_number}: SKU is required")
+
+        if sku in seen_skus:
+            raise HTTPException(status_code=400, detail=f"Row {row_number}: duplicate SKU '{sku}'")
+        seen_skus.add(sku)
+
+        try:
+            numeric_quantity = float(str(quantity_value).strip())
+            if not numeric_quantity.is_integer():
+                raise ValueError()
+            quantity_to_add = int(numeric_quantity)
+        except (TypeError, ValueError, OverflowError):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Row {row_number}: quantity for SKU '{sku}' must be a whole number"
+            )
+
+        if quantity_to_add <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Row {row_number}: quantity for SKU '{sku}' must be greater than zero"
+            )
+
+        parsed_rows.append({
+            "row_number": row_number,
+            "sku": sku,
+            "quantity": quantity_to_add,
+        })
+
+    if not parsed_rows:
+        raise HTTPException(status_code=400, detail="No inventory rows found to import")
+    if len(parsed_rows) > 5000:
+        raise HTTPException(status_code=400, detail="A maximum of 5,000 inventory rows can be imported at once")
+
+    conn = get_connection()
+    try:
+        conn.autocommit = False
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT role, username, current_session_token, is_active
+                FROM users
+                WHERE user_id = %s
+                """,
+                (actor_id,),
+            )
+            actor = cur.fetchone()
+
+            if (
+                not actor
+                or not actor.get("is_active")
+                or not x_session_token
+                or not actor.get("current_session_token")
+                or actor["current_session_token"] != x_session_token
+            ):
+                raise HTTPException(status_code=401, detail="Invalid or expired session")
+
+            role = (actor.get("role") or "").strip().lower()
+            username = (actor.get("username") or "").strip().lower()
+            allowed_roles = {
+                "super admin",
+                "system administrator",
+                "administrator",
+                "manager",
+            }
+            if role not in allowed_roles and username != "rootadminnginamo":
+                raise HTTPException(status_code=403, detail="Unauthorized to import inventory")
+
+            imported_items = []
+
+            for item in parsed_rows:
+                cur.execute(
+                    """
+                    SELECT
+                        i.inventory_id,
+                        i.product_id,
+                        p.product_name,
+                        p.sku,
+                        i.quantity,
+                        i.expected,
+                        i.actual,
+                        i.reorder_level
+                    FROM inventory i
+                    JOIN products p ON p.product_id = i.product_id
+                    WHERE UPPER(TRIM(p.sku)) = %s
+                      AND i.status = 'Active'
+                    FOR UPDATE OF i
+                    """,
+                    (item["sku"],)
+                )
+                inventory_row = cur.fetchone()
+
+                if not inventory_row:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Row {item['row_number']}: SKU '{item['sku']}' "
+                            "does not match an active inventory item. No changes were saved."
+                        )
+                    )
+
+                inventory_id = inventory_row["inventory_id"]
+                product_id = inventory_row["product_id"]
+                product_name = inventory_row["product_name"]
+                current_quantity = int(inventory_row["quantity"] or 0)
+                current_expected = int(inventory_row["expected"] or 0)
+                current_actual = int(inventory_row["actual"] or 0)
+                quantity_to_add = item["quantity"]
+
+                new_quantity = current_quantity + quantity_to_add
+                new_expected = current_expected + quantity_to_add
+                new_actual = current_actual + quantity_to_add
+                difference_before = current_actual - current_expected
+                difference_after = new_actual - new_expected
+                reason = f"Inventory file import: {filename[:150]}"
+
+                cur.execute(
+                    """
+                    UPDATE inventory
+                    SET quantity = %s,
+                        expected = %s,
+                        actual = %s,
+                        last_updated = %s,
+                        reason_adjustment = %s
+                    WHERE inventory_id = %s
+                    """,
+                    (
+                        new_quantity,
+                        new_expected,
+                        new_actual,
+                        date.today(),
+                        reason,
+                        inventory_id,
+                    )
+                )
+
+                cur.execute(
+                    """
+                    INSERT INTO inventory_stock_events (
+                        inventory_id, product_id, event_type,
+                        quantity_before, quantity_after, quantity_delta,
+                        expected_before, expected_after, expected_delta,
+                        actual_before, actual_after, actual_delta,
+                        difference_before, difference_after,
+                        reference_type, reference_id, reason
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        inventory_id,
+                        product_id,
+                        "IMPORT_RESTOCK",
+                        current_quantity,
+                        new_quantity,
+                        quantity_to_add,
+                        current_expected,
+                        new_expected,
+                        quantity_to_add,
+                        current_actual,
+                        new_actual,
+                        quantity_to_add,
+                        difference_before,
+                        difference_after,
+                        "inventory_import",
+                        str(inventory_id),
+                        reason,
+                    )
+                )
+
+                add_audit_log(
+                    cur,
+                    actor_id,
+                    "IMPORT_INVENTORY",
+                    "inventory",
+                    inventory_id,
+                    (
+                        f"Imported {quantity_to_add} units for {product_name} "
+                        f"(SKU: {item['sku']}) from file {filename}. "
+                        f"Quantity: {current_quantity} -> {new_quantity}; "
+                        f"Expected: {current_expected} -> {new_expected}; "
+                        f"Actual: {current_actual} -> {new_actual}"
+                    )
+                )
+
+                imported_items.append({
+                    "sku": item["sku"],
+                    "product_name": product_name,
+                    "quantity_added": quantity_to_add,
+                })
+
+            _invalidate_analytics_cache(cur)
+            conn.commit()
+
+            return {
+                "ok": True,
+                "message": f"Successfully added stock to {len(imported_items)} inventory items.",
+                "imported_count": len(imported_items),
+                "items": imported_items,
+            }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        logger.exception("Inventory file import failed")
+        raise HTTPException(status_code=500, detail="Inventory import failed. No changes were saved.")
     finally:
         conn.close()
 

@@ -40,6 +40,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
               permissions: u.permissions,
               is_root_admin: u.is_root_admin,
               avatar_url: u.avatar_url ?? null,
+              session_token: current?.session_token ?? session.session_token ?? null,
             });
             window.dispatchEvent(new Event("invensight_profile_updated"));
           }

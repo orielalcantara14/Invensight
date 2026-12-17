@@ -1,4 +1,4 @@
-import { Search, Download, Package, Edit2, Trash2, Eye, AlertTriangle, Archive, ChevronLeft, Plus, Info } from "lucide-react";
+import { Search, Download, Upload, Package, Edit2, Trash2, Eye, AlertTriangle, Archive, ChevronLeft, Plus, Info } from "lucide-react";
 import { useState, useEffect } from "react";
 import { useSearchParams, Link } from "react-router";
 import { api, type InventoryItem } from "@/services/api";
@@ -35,6 +35,18 @@ export function Inventory() {
   
   const [searchParams] = useSearchParams();
 
+  const downloadInventoryImportTemplate = () => {
+    const csv = "\uFEFFSKU,Quantity\r\n";
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "InvenSight_Inventory_Import_Template.csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
   const fetchInventory = async () => {
     setIsLoading(true);
     try {
@@ -206,6 +218,47 @@ export function Inventory() {
                 Bulk Adjust / Restock
               </button>
             </ProtectedAction>
+
+            <ProtectedAction module="Inventory" action="Import">
+              <input
+                id="inventory-import-file"
+                type="file"
+                accept=".csv,.xlsx"
+                className="hidden"
+                onChange={async (event) => {
+                  const input = event.currentTarget;
+                  const file = input.files?.[0];
+                  if (!file) return;
+
+                  try {
+                    const result = await api.importInventoryFile(file);
+                    toast.success(result.message || "Inventory imported successfully");
+                    await fetchInventory();
+                  } catch (error) {
+                    toast.error(error instanceof Error ? error.message : "Inventory import failed");
+                  } finally {
+                    input.value = "";
+                  }
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => document.getElementById("inventory-import-file")?.click()}
+                className="flex items-center gap-2 px-4 sm:px-5 py-2 sm:py-2.5 rounded-xl border border-border bg-card text-foreground hover:bg-muted transition-all shadow-sm font-medium text-xs sm:text-sm cursor-pointer"
+              >
+                <Upload className="w-4 h-4" />
+                Import Inventory
+              </button>
+              <button
+                type="button"
+                onClick={downloadInventoryImportTemplate}
+                className="flex items-center gap-2 px-4 sm:px-5 py-2 sm:py-2.5 rounded-xl border border-border bg-card text-foreground hover:bg-muted transition-all shadow-sm font-medium text-xs sm:text-sm cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                Download Import Template
+              </button>
+            </ProtectedAction>
+
             <ProtectedAction module="Products" action="Add">
               <button 
                 onClick={() => setIsAddProductOpen(true)}
